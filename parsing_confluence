@@ -1,0 +1,1655 @@
+콘텐츠로 건너뛰기
+
+나의 말:
+atlassian-python-api로 page 읽어서 vectorstore에 저장하려고 하는데 page가 markup 구성이던데 이러면 vector에 noise가 들어갈 것 같은데 이거 제거 하는 방법
+ChatGPT의 말:
+좋은 포인트야 👍
+Confluence page → VectorStore 파이프라인에서 markup noise 제거는 거의 필수 작업이야.
+atlassian-python-api로 읽으면 보통 Confluence Storage Format(XML/HTML 계열) 이 그대로 오거든.
+
+아래를 실무 기준으로 정리해볼게.
+
+1. Confluence page가 왜 noisy한가
+atlassian-python-api로 page를 읽으면 보통 이런 구조야:
+
+page["body"]["storage"]["value"]
+내용은 대략 이런 형태 👇
+
+<p>This is text</p>
+<ac:structured-macro ac:name="code">
+  <ac:plain-text-body><![CDATA[print("hello")]]></ac:plain-text-body>
+</ac:structured-macro>
+<table>
+  <tr><td>...</td></tr>
+</table>
+문제점:
+
+<ac:*> 매크로
+
+<table> 구조
+
+<span style=...>
+
+navigation / expand / panel 매크로
+→ 그대로 embedding 하면 semantic signal 희석
+
+2. 추천 파이프라인 (정석)
+Confluence Storage → Clean Text → Chunk → Embed
+
+Confluence XML
+   ↓
+HTML/XML 파싱
+   ↓
+불필요 태그 제거
+   ↓
+텍스트 정규화
+   ↓
+Chunking
+   ↓
+VectorStore
+3. 가장 쉬운 방법 (BeautifulSoup 사용)
+1️⃣ Storage format을 HTML로 간주하고 파싱
+from bs4 import BeautifulSoup
+
+def confluence_to_text(storage_value: str) -> str:
+    soup = BeautifulSoup(storage_value, "html.parser")
+
+    # 제거할 태그
+    for tag in soup([
+        "script",
+        "style",
+        "ac:structured-macro",
+        "ac:parameter",
+        "ac:plain-text-body",
+    ]):
+        tag.decompose()
+
+    # 테이블을 텍스트로 변환하고 싶다면 제거 X (아래에서 다룸)
+    text = soup.get_text(separator="\n")
+
+    return clean_text(text)
+2️⃣ 텍스트 정규화 (중요)
+import re
+
+def clean_text(text: str) -> str:
+    text = re.sub(r"\n{2,}", "\n\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+➡ 이 단계만 해도 embedding 품질 체감 차이 큼
+
+4. 매크로별 처리 전략 (실무 핵심)
+✅ Code block (살릴지 말지 결정)
+<ac:structured-macro ac:name="code">
+선택지
+
+❌ 일반 문서 검색 → 제거
+
+✅ 개발 문서 → ``` 로 감싸서 유지
+
+for macro in soup.find_all("ac:structured-macro"):
+    if macro.get("ac:name") == "code":
+        code = macro.get_text()
+        macro.replace_with(f"\n```{code}```\n")
+    else:
+        macro.decompose()
+✅ Table 처리 (중요)
+방법 A – 그냥 제거 (가장 간단)
+for table in soup.find_all("table"):
+    table.decompose()
+방법 B – Row 단위 텍스트로 flatten (추천)
+def table_to_text(table):
+    rows = []
+    for tr in table.find_all("tr"):
+        cells = [td.get_text(strip=True) for td in tr.find_all(["td", "th"])]
+        rows.append(" | ".join(cells))
+    return "\n".join(rows)
+
+for table in soup.find_all("table"):
+    table.replace_with("\n" + table_to_text(table) + "\n")
+➡ QA 성능이 훨씬 좋아짐
+
+5. Chunking 전에 꼭 할 것
+문단 기준 chunking
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=500,
+    chunk_overlap=100,
+    separators=["\n\n", "\n", ".", " "]
+)
+
+chunks = splitter.split_text(clean_text)
+6. 메타데이터 전략 (중요)
+Noise 제거만큼 중요한 게 metadata야.
+
+metadata = {
+    "page_id": page["id"],
+    "title": page["title"],
+    "space": page["space"]["key"],
+    "url": page["_links"]["webui"],
+}
+➡ embedding이 헷갈려도 retrieval filtering으로 커버 가능
+
+7. 한 줄 요약 (실무 결론)
+✔ 절대 그대로 vector에 넣지 마라
+✔ Storage format → HTML 파싱 필수
+✔ macro / table / code 정책을 먼저 정해라
+✔ clean text + chunking 후 embedding
+
+원하면 다음도 도와줄 수 있어:
+
+📦 Confluence → LangChain Document Loader 직접 만들기
+
+🧠 page hierarchy(부모-자식) 반영한 embedding 전략
+
+🧪 markup 제거 전/후 retrieval 성능 비교 방법
+
+어디까지 자동화하려는지 말해주면 거기에 맞춰 구조도 짜줄게.
+
+나의 말:
+1) 1, 2번 코드 자세히 설명 (bs와 re에 익숙하지 않음) 2) tabe 처리 관련해서는 atlassian-python-api에서 table을 md 형식으로 parsing하는 api가 있던데 이건 어떄? enbedding 시 table은 처리는 row flatten이 일반적이야?
+ChatGPT의 말:
+아주 좋은 질문이야. 지금 단계에서 “왜 이렇게 처리하는지”를 이해하면 이후에 RAG 품질이 확 달라져.
+차근차근 설명할게.
+
+1️⃣ 1, 2번 코드 자세히 설명
+(bs4 / re에 익숙하지 않다는 전제)
+
+1-1. BeautifulSoup이 뭘 하는 도구인가
+BeautifulSoup (bs4) 는
+👉 HTML / XML 문서를 “트리 구조(DOM)”로 바꿔서 다루기 쉽게 해주는 라이브러리야.
+
+Confluence storage format은 사실상 HTML + XML 이라서
+string으로 처리하면 너무 복잡 → 파싱 라이브러리 필수
+
+1-2. 핵심 코드 다시 보기
+from bs4 import BeautifulSoup
+
+def confluence_to_text(storage_value: str) -> str:
+    soup = BeautifulSoup(storage_value, "html.parser")
+
+    for tag in soup([
+        "script",
+        "style",
+        "ac:structured-macro",
+        "ac:parameter",
+        "ac:plain-text-body",
+    ]):
+        tag.decompose()
+
+    text = soup.get_text(separator="\n")
+    return clean_text(text)
+1-3. 줄 단위로 설명
+🔹 soup = BeautifulSoup(storage_value, "html.parser")
+storage_value = "<p>Hello</p><p>World</p>"
+이걸 그냥 문자열로 두면:
+
+"<p>Hello</p><p>World</p>"
+BeautifulSoup은 이걸 내부적으로 이렇게 바꿔 👇
+
+Document
+ ├── p → "Hello"
+ └── p → "World"
+즉:
+
+태그
+
+텍스트
+
+계층 구조
+를 객체로 접근 가능
+
+🔹 soup([...]) 이 문법은 뭐야?
+soup(["script", "style"])
+👉 해당 태그 이름을 가진 모든 요소를 찾는다
+
+즉:
+
+soup.find_all("script")
+soup.find_all("style")
+을 한 번에 쓰는 축약 문법
+
+🔹 tag.decompose()
+<tag>내용</tag>
+👉 태그 + 내부 내용까지 완전히 삭제
+
+예시:
+
+<p>Hello <span>World</span></p>
+span.decompose()
+결과:
+
+<p>Hello </p>
+⚠️ extract()는 태그만 떼고 내용은 살리지만
+👉 decompose()는 완전 제거
+
+Embedding에서는 보통 완전 제거가 안전
+
+🔹 soup.get_text(separator="\n")
+<p>A</p><p>B</p>
+soup.get_text()
+# "AB"
+
+soup.get_text(separator="\n")
+# "A\nB"
+👉 문단 구조 보존용
+Chunking 품질에 매우 중요
+
+1-4. 정규식(re) 정리
+코드 다시 보기
+import re
+
+def clean_text(text: str) -> str:
+    text = re.sub(r"\n{2,}", "\n\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+🔹 re.sub() 기본 구조
+re.sub(패턴, 바꿀문자열, 대상문자열)
+🔹 \n{2,} 의미
+\n      → 줄바꿈
+{2,}   → 2번 이상 반복
+즉:
+
+\n\n\n\n\n
+→
+
+\n\n
+👉 문단 구분은 유지하되 과한 줄바꿈 제거
+
+🔹 [ \t]{2,} 의미
+[ \t]   → 공백 또는 탭
+{2,}    → 2번 이상
+"hello     world"
+→
+
+"hello world"
+👉 LLM embedding에서 공백 수는 의미 없음 → 제거
+
+2️⃣ Table 처리: atlassian-python-api의 MD 파싱 vs 직접 처리
+이건 아주 좋은 질문이고, 결론부터 말하면 👇
+
+있으면 쓰는 게 좋다. 다만 그대로 embedding 하는 건 비추천
+
+2-1. atlassian-python-api의 table → markdown
+Confluence API에는 이런 옵션들이 있음:
+
+page = confluence.get_page_by_id(
+    page_id,
+    expand="body.storage,body.view"
+)
+body.storage → XML
+
+body.view → HTML (렌더링된 결과)
+
+또 일부 wrapper에서는:
+
+table을 markdown 형태로 변환해주는 helper 존재
+
+✔ 장점
+사람이 읽기 좋음
+
+디버깅 편함
+
+RAG에서 LLM이 이해하기 쉬움
+
+❌ 단점 (embedding 관점)
+| col1 | col2 | col3 |
+|------|------|------|
+| A    | B    | C    |
+Embedding 시:
+
+| 기호
+
+정렬용 row
+
+반복 패턴
+
+👉 semantic density 낮음
+👉 cosine similarity에 방해됨
+
+2-2. embedding 시 table 처리의 “정답”
+🔑 결론부터
+Row flatten 방식이 가장 일반적이고 성능도 안정적
+
+예시 비교
+❌ Markdown 그대로
+| Name | Role | Level |
+| --- | --- | --- |
+| John | Backend | Senior |
+✅ Row flatten
+Name: John, Role: Backend, Level: Senior
+Embedding 모델 입장에서:
+
+자연어
+
+key-value 구조
+
+문장처럼 처리 가능
+
+👉 retrieval 정확도 ↑
+
+2-3. 실무에서 쓰는 table 전략 3가지
+🥇 1순위 (추천)
+Column명: 값, Column명: 값
+def table_to_text(table):
+    headers = [th.get_text(strip=True) for th in table.find_all("th")]
+
+    rows = []
+    for tr in table.find_all("tr"):
+        cells = [td.get_text(strip=True) for td in tr.find_all("td")]
+        if headers and len(headers) == len(cells):
+            row = ", ".join(f"{h}: {c}" for h, c in zip(headers, cells))
+        else:
+            row = " | ".join(cells)
+        rows.append(row)
+
+    return "\n".join(rows)
+🥈 2순위
+table → bullet list
+
+검색 위주 RAG
+
+🥉 3순위
+Markdown 그대로
+
+LLM context용으로만 사용
+
+embedding X
+
+3️⃣ 요약 (실무 기준)
+bs / re
+bs4: 구조 제거
+
+re: 텍스트 정규화
+
+table
+API에서 md 제공 → 파싱은 OK
+
+embedding → row flatten이 표준
+
+markdown table은 retrieval 성능 떨어짐
+
+다음 단계 제안
+원하면 다음을 이어서 볼 수 있어 👇
+1️⃣ Confluence → LangChain Document Loader 직접 구현
+2️⃣ table만 따로 vectorstore 분리하는 전략
+3️⃣ parent page + table row child embedding 구조
+
+지금 RAG의 목적이
+
+“정책/문서 QA”
+
+“운영 데이터 검색”
+중 뭐에 가까운지도 알려주면 최적 구조로 잡아줄게.
+
+나의 말:
+1. bs는 "html.parser"도 있고 "xml.parser"도 있어? 2. confluence는 body.view와 body.storage 모두 html 형식이야? 3. html과 xml의 차이는 뭐야? 4. soup.find_all("ac") 하면 매크로만 다 찾아줘?
+ChatGPT의 말:
+질문들이 전부 **“지금 이해 안 하면 나중에 계속 헷갈리는 포인트”**들이라서 아주 좋아 👍
+개념 → Confluence → BeautifulSoup 순서로 정리해줄게.
+
+1️⃣ bs에는 "html.parser"와 "xml.parser"가 있어?
+✅ 결론부터
+BeautifulSoup의 파서 종류는 여러 개
+
+"xml.parser"라는 이름은 없다
+
+XML용은 "xml" 또는 "lxml-xml"을 쓴다
+
+BeautifulSoup에서 자주 쓰는 파서들
+BeautifulSoup(markup, "html.parser")   # 표준 HTML 파서 (파이썬 내장)
+BeautifulSoup(markup, "lxml")           # 빠르고 관대한 HTML 파서
+BeautifulSoup(markup, "xml")            # XML 전용
+BeautifulSoup(markup, "lxml-xml")       # XML + lxml
+HTML parser vs XML parser 차이
+"html.parser"
+태그가 깨져 있어도 최대한 복구
+
+대소문자 무시
+
+HTML 문서에 최적화
+
+"xml" / "lxml-xml"
+형식 엄격
+
+태그 안 닫히면 에러
+
+네임스페이스 개념 있음
+
+🔑 Confluence에선 뭘 써야 할까?
+99% 경우 "html.parser"가 맞다
+
+왜냐하면:
+
+Confluence storage는 HTML처럼 보이지만 XML strict하지 않음
+
+<ac:structured-macro> 같은 커스텀 태그 존재
+
+xml parser 쓰면 깨지는 경우 많음
+
+2️⃣ Confluence body.view와 body.storage는 둘 다 HTML이야?
+짧은 답
+둘 다 “HTML 계열”이지만 성격이 다르다
+
+body.storage
+"body": {
+  "storage": {
+    "value": "<ac:structured-macro>...</ac:structured-macro>",
+    "representation": "storage"
+  }
+}
+특징
+Confluence 원본 데이터
+
+매크로, 변수, 구조 정보 포함
+
+사람이 보기엔 불편
+
+기계 처리용
+
+👉 HTML + XML의 혼합 (Confluence 전용 dialect)
+
+body.view
+"body": {
+  "view": {
+    "value": "<p>Rendered HTML</p>",
+    "representation": "view"
+  }
+}
+특징
+실제 브라우저에 렌더링되는 HTML
+
+매크로가 펼쳐져 있음
+
+<table>이 일반 HTML table
+
+사람 친화적
+
+👉 거의 순수 HTML
+
+언제 뭘 써야 할까?
+목적	추천
+구조 분석, macro 판단	storage
+embedding, text 추출	view
+table 처리	view
+코드 블록 제어	storage
+👉 둘 다 받아서 상황별로 쓰는 게 베스트
+
+3️⃣ HTML과 XML의 차이 (정확히)
+이거 헷갈리면 soup 동작이 이해 안 돼.
+
+HTML
+표현 중심
+
+브라우저가 최대한 알아서 해석
+
+태그 안 닫아도 OK
+
+<p>Hello
+<p>World
+→ 브라우저는 알아서 보정
+
+XML
+데이터 표현 중심
+
+규칙 엄격
+
+태그 반드시 닫혀야 함
+
+<p>Hello</p>
+<p>World</p>
+조금만 어겨도 파싱 실패
+
+결정적 차이
+항목	HTML	XML
+목적	화면 표시	데이터 구조
+엄격성	느슨	매우 엄격
+대소문자	무시	구분
+네임스페이스	없음	있음
+Confluence storage가 애매한 이유
+<ac:structured-macro ac:name="code">
+XML처럼 보이지만
+
+HTML parser로 파싱하는 게 안정적
+
+XML parser 쓰면 namespace 처리 필요
+
+4️⃣ soup.find_all("ac") 하면 매크로만 다 찾아줘?
+❌ 아니다
+soup.find_all("ac")
+👉 아무것도 안 나오거나 엉뚱한 결과
+
+이유: ac:는 태그 이름이 아니라 네임스페이스 접두사
+<ac:structured-macro>
+<ac:parameter>
+BeautifulSoup 입장에서는:
+
+태그 이름 = "ac:structured-macro"
+
+"ac"라는 태그는 없음
+
+올바른 매크로 찾는 방법
+✅ 1️⃣ 태그 이름 그대로
+soup.find_all("ac:structured-macro")
+가장 명확하고 안전
+
+✅ 2️⃣ prefix 기준으로 찾기 (실무에서 자주 씀)
+soup.find_all(lambda tag: tag.name.startswith("ac:"))
+👉 모든 Confluence 매크로 찾기
+
+✅ 3️⃣ name 속성 기준
+soup.find_all("ac:structured-macro", {"ac:name": "code"})
+특정 macro만
+
+XML parser였다면?
+soup.find_all("structured-macro")
+이런 식으로 namespace 분리해서 다뤄야 함
+→ 귀찮고 에러 많음
+→ 그래서 html.parser 권장
+
+🔚 핵심 요약
+1️⃣ parser
+"xml.parser" ❌
+
+"xml" / "lxml-xml" ⭕
+
+Confluence → "html.parser" ⭕
+
+2️⃣ Confluence body
+storage = 원본 구조 (macro 포함)
+
+view = 렌더링된 HTML
+
+embedding은 view가 편함
+
+3️⃣ HTML vs XML
+HTML: 느슨, 화면용
+
+XML: 엄격, 데이터용
+
+Confluence storage = 중간 어딘가
+
+4️⃣ 매크로 찾기
+find_all("ac") ❌
+
+find_all("ac:structured-macro") ⭕
+
+startswith("ac:") 패턴 추천
+
+다음으로 이어가면 좋은 주제 👇
+
+body.view + body.storage 병합 전략
+
+macro 타입별 embedding 정책
+
+Confluence RAG에서 retrieval 성능 튜닝 체크리스트
+
+어디까지 만들 계획인지 말해주면 거기 맞춰서 더 파줄게.
+
+나의 말:
+1. html과 xml 이용 목적이 다른 건 알았는데, 그 둘은 tag가 거의 비슷해서 내용을 봤을 때 이게 xml인지 html인지 알기가 항상 어려운 것 같은데 구별법이 있어? 2. body.view에는 macro tag 없어? 3. bs는 web page 가져오는 용도가 메인인줄 알았는데 가져와서 parsing이 주 목적인가보네?
+ChatGPT의 말:
+이 질문 3개는 사실 같은 뿌리의 혼란에서 나와 👍
+“겉모습은 같은데 왜 다르게 취급하지?” 라는 지점이거든.
+개념 → Confluence → BeautifulSoup 순으로 정확히 정리해줄게.
+
+1️⃣ HTML인지 XML인지, 내용만 보고 구별할 수 있어?
+🔑 결론부터
+완벽하게 100% 구별하는 방법은 없다
+대신 **“강력한 힌트들”**은 있다.
+
+1-1. 가장 신뢰도 높은 구별 기준 = “어디서 왔는가”
+출처	거의 확정
+웹 브라우저 렌더링 결과	HTML
+REST API의 data field	XML 또는 JSON
+설정 파일, 데이터 포맷	XML
+Confluence storage	XML-like
+Confluence view	HTML
+👉 문서의 출처가 제일 중요
+
+1-2. 문법 힌트들 (확률적)
+✅ XML일 가능성 ↑
+<?xml version="1.0" encoding="UTF-8"?>
+XML declaration 존재
+
+최상위 root tag 하나만 존재
+
+모든 태그 닫힘
+
+<br />
+<img />
+self-closing 태그
+
+<ac:structured-macro ac:name="code">
+namespace(prefix) 사용 (ac:)
+
+✅ HTML일 가능성 ↑
+<!DOCTYPE html>
+<html>
+<p>Hello
+<p>World
+태그 안 닫힘 허용
+
+<div class="x">
+class, id, style 중심
+
+1-3. 하지만 현실은?
+요즘 HTML은 XHTML 스타일이라
+→ XML처럼 보이고
+→ XML도 HTML처럼 보인다
+
+그래서:
+
+문법만 보고 판단 ❌
+
+의도(목적) 기준으로 판단 ⭕
+
+1-4. 실무 기준 한 줄 정리
+❓ “이게 XML인가 HTML인가?”
+✅ “이걸 브라우저가 렌더링하나, 데이터로 쓰나?”
+
+2️⃣ body.view에는 macro tag 없어?
+🔑 짧은 답
+거의 없다. 하지만 완전히 0은 아니다
+
+2-1. 원칙
+body.storage → macro 그대로
+
+body.view → macro가 “결과물”로 치환됨
+
+예시
+storage
+<ac:structured-macro ac:name="info">
+  <ac:parameter ac:name="title">Note</ac:parameter>
+</ac:structured-macro>
+view
+<div class="confluence-information-macro confluence-information-macro-info">
+  <p>Note</p>
+</div>
+👉 <ac:structured-macro> 사라짐
+
+2-2. 그래도 남아있는 경우
+경우	설명
+include-page	include된 결과 HTML
+expand	펼쳐진 HTML
+unknown macro	fallback HTML
+iframe macro	iframe tag
+즉:
+
+macro tag는 없음
+
+macro의 “효과”만 남음
+
+3️⃣ bs는 웹 페이지 가져오는 용도 아니야?
+❌ 오해
+BeautifulSoup은 웹을 가져오지 않는다
+
+3-1. BeautifulSoup의 역할
+“문서를 가져오는 게 아니라, 이미 있는 문서를 파싱한다”
+
+html = "<p>Hello</p>"
+soup = BeautifulSoup(html, "html.parser")
+이게 핵심 용도야.
+
+3-2. 흔한 오해 이유
+보통 이렇게 같이 쓰이기 때문 👇
+
+import requests
+from bs4 import BeautifulSoup
+
+html = requests.get(url).text
+soup = BeautifulSoup(html, "html.parser")
+그래서:
+
+requests → 가져오기
+
+bs → 파싱
+
+👉 역할 완전 분리
+
+3-3. bs의 진짜 강점
+✔ HTML/XML “구조적 접근”
+soup.find_all("table")
+soup.find("div", class_="content")
+✔ 에러 내성
+깨진 HTML도 최대한 복구
+
+실무 문서에 매우 강함
+
+3-4. Confluence에서 bs가 특히 잘 맞는 이유
+storage / view 모두 문자열
+
+HTML/XML 중간 형태
+
+namespace, 매크로, table 혼재
+
+👉 정규식만으로는 절대 불가
+
+🔚 최종 요약
+1️⃣ HTML vs XML 구별
+문법만으로는 불가능
+
+출처 + 목적 기준이 가장 정확
+
+2️⃣ body.view
+macro tag는 사라짐
+
+결과 HTML만 남음
+
+parsing 쉬움
+
+3️⃣ BeautifulSoup
+웹 크롤러 ❌
+
+문서 파서 ⭕
+
+Confluence, Notion, Wiki 계열에 최적
+
+다음으로 이어가면 딱 좋은 주제 👇
+
+body.view vs storage 혼합 전략
+
+view 기반 embedding + storage 기반 metadata
+
+bs 대신 lxml / selectolax 비교
+
+지금 구조 설계 단계면, RAG 파이프라인 전체 한 번에 정리해줄 수도 있어.
+
+나의 말:
+1. confluence page의 macro tag의 수는 유한해? 2. confluence는 body.storage는 말그대로 page가 저장된 형태이고 page.view는 storage의 내용을 web에서 보기 좋게 바꾼 것. 맞아? 3. confluence page 중에 parsing이 어려워보이는 게 expand & collapse가 있는 경우와 page 내에 tab?이 있는 경우 등 한 page 내에서 내용을 다 보여주지 않는 case에도 parsing 괜찮을까?
+ChatGPT의 말:
+질문이 이제 “파싱이 가능한가?” → “어디까지 신뢰해도 되는가?” 단계로 넘어왔어.
+이건 RAG 설계자 관점 질문들이라서, 개념 + 실제 동작을 분리해서 답할게.
+
+1️⃣ Confluence page의 macro tag 수는 유한해?
+🔑 결론
+이론적으로는 무한,
+실무적으로는 “유한 + 확장 가능”
+
+1-1. Atlassian이 기본 제공하는 매크로
+info / note / warning / tip
+
+expand
+
+include-page
+
+code
+
+table-of-contents
+
+tabs
+
+panel
+
+status
+
+tasklist
+
+jira
+
+excerpt / excerpt-include
+
+iframe / html (제한적)
+
+👉 이건 유한 집합
+
+1-2. 그런데 왜 “무한”이냐면
+🔸 1) Marketplace App 매크로
+draw.io
+
+Gliffy
+
+Scroll Documents
+
+Figma embed
+
+Miro embed
+
+자체 플러그인
+
+→ 매크로 이름이 제각각
+
+<ac:structured-macro ac:name="drawio-diagram">
+🔸 2) 조직 내부 커스텀 매크로
+사내 플러그인
+
+자동 문서 생성용 매크로
+
+1-3. 실무 관점 정리
+❌ “모든 매크로를 다 이해하겠다”
+⭕ “이해 가능한 매크로만 처리하고 나머지는 안전하게 무시”
+
+이게 정답.
+
+2️⃣ body.storage vs body.view 이해가 맞아?
+✅ 네 이해는 정확하다 (거의 교과서 수준)
+조금만 더 정확히 정리해보면 👇
+
+body.storage
+Confluence의 canonical source
+
+매크로 / 파라미터 / 구조 보존
+
+다시 edit 가능
+
+DB에 저장되는 형태
+
+storage = "편집 가능한 원본"
+body.view
+storage를 Confluence 렌더러가 해석한 결과
+
+브라우저에 보여주기 위한 HTML
+
+매크로 → HTML 결과물
+
+다시 edit 불가
+
+view = "렌더링 결과"
+한 줄로 요약
+storage → view = “컴파일”
+
+(소스 코드 → 실행 결과 같은 관계)
+
+3️⃣ expand / collapse, tabs 같은 “안 보이는 콘텐츠”는 parsing 괜찮을까?
+이게 제일 중요한 질문이야.
+
+🔑 결론부터
+API 기준으로는 “전부 보인다”
+(UI에서 안 보이는 것과 API는 다르다)
+
+3-1. expand / collapse
+UI
+접혀 있음
+
+클릭해야 보임
+
+API (body.view)
+<div class="expand-container">
+  <div class="expand-content">
+    <p>숨겨진 내용</p>
+  </div>
+</div>
+👉 이미 HTML 안에 다 들어 있음
+
+BeautifulSoup:
+
+soup.get_text()
+→ 숨겨진 내용 포함됨
+
+3-2. Tabs (Confluence tabs macro)
+UI
+하나의 탭만 활성화
+
+나머지는 숨김
+
+API (body.view)
+<div class="tabs">
+  <div class="tab-pane">내용 A</div>
+  <div class="tab-pane">내용 B</div>
+</div>
+👉 모든 탭 내용이 HTML에 존재
+
+3-3. 그래서 parsing이 왜 괜찮냐면
+Confluence 렌더러는:
+
+visibility는 CSS/JS로 제어
+
+DOM에서는 제거하지 않음
+
+즉:
+
+사람 눈에는 안 보임
+
+API 응답에는 있음
+
+3-4. parsing이 진짜 어려운 경우 (주의)
+케이스	이유
+iframe embed	외부 콘텐츠
+include-page	다른 page 의존
+jira macro	실시간 API
+draw.io	binary / svg
+whiteboard	canvas 기반
+👉 이런 건 내용을 “가져오는 게 아니라 참조”만 존재
+
+3-5. 실무 대응 전략 (강추)
+✅ 전략 A (가장 안전)
+body.view 기준으로:
+
+iframe / 외부 embed → 제거
+
+expand / tabs → 그대로 text 추출
+
+✅ 전략 B (고급)
+storage에서:
+
+expand, tabs 구조 파악
+
+"Expand Section: XXX" 같은 헤더 추가
+
+[Tab: Backend]
+내용...
+
+[Tab: Frontend]
+내용...
+🔚 최종 요약
+1️⃣ macro 수
+기본은 유한
+
+확장은 무한
+
+전부 처리하려 하지 마라
+
+2️⃣ storage / view
+네 이해 정확
+
+storage = source
+
+view = rendered output
+
+3️⃣ 숨겨진 콘텐츠
+UI 기준 ❌
+
+API 기준 ⭕
+
+expand / tabs → 파싱 문제 없음
+
+iframe / 외부 embed → 별도 처리 필요
+
+이제 다음 단계는 거의 정해져 있어 👇
+👉 “매크로를 이해하는 RAG” vs “매크로를 무시하는 RAG”
+
+원하면:
+
+실제 Confluence page 샘플 기준으로
+
+어떤 매크로를 살리고, 어떤 걸 버릴지 정책표
+
+vectorstore 분리 전략 (본문 / 표 / 코드)
+
+까지 같이 정리해줄게.
+
+나의 말:
+1. 매크로 이름이 유한하냐고 물어본 게 아니라 macro tag가 유한하냐고 물어본 거야 2. body.view로 page를 가져온 경우에 매크로 내에 본문이 있을 수도 있어?
+ChatGPT의 말:
+아, 질문 의도를 정확히 짚어줘서 고마워 👍
+이건 Confluence 내부 표현 방식을 제대로 이해해야 답할 수 있는 질문들이야.
+두 질문 모두 **명확한 “Yes / No + 이유”**로 정리할게.
+
+1️⃣ Confluence의 macro tag 자체는 유한해?
+🔑 결론
+네, macro tag의 “종류(tag name)” 자체는 사실상 유한하다
+
+그리고 네가 궁금해한 포인트는 이게 맞다.
+
+1-1. Confluence storage에서 macro를 표현하는 방식
+Confluence는 매크로마다 태그를 새로 만들지 않는다.
+
+대부분의 매크로는 단 하나의 태그로 표현된다:
+
+<ac:structured-macro ac:name="expand">
+<ac:structured-macro ac:name="code">
+<ac:structured-macro ac:name="tabs">
+👉 매크로의 “종류”는 ac:name 속성으로 구분
+👉 태그 자체는 동일
+
+1-2. 실제로 등장하는 macro 관련 태그들
+Confluence storage에서 매크로 관련 태그는 거의 아래로 고정됨:
+
+태그	역할
+ac:structured-macro	모든 구조적 매크로
+ac:parameter	매크로 파라미터
+ac:rich-text-body	매크로 안의 본문
+ac:plain-text-body	코드/텍스트 전용 본문
+ac:link	매크로 내부 링크
+👉 이 태그 세트는 고정(유한)
+
+⚠️ 예외 (드물지만 존재)
+아주 오래된 Confluence 버전
+
+legacy macro
+
+그래도 실무에서 만나는 건 거의 위 목록
+
+1-3. 그래서 실무적으로 왜 중요한가?
+“macro tag가 유한하다”는 말의 진짜 의미는 👇
+
+startswith("ac:") 로 전부 찾을 수 있음
+
+tag name으로 분기할 필요 없음
+
+ac:name 값만 보면 된다
+
+즉:
+
+for macro in soup.find_all("ac:structured-macro"):
+    macro_type = macro.get("ac:name")
+이게 정석 접근
+
+2️⃣ body.view에도 매크로 안에 “본문 텍스트”가 있을 수 있어?
+🔑 결론
+일반적으로는 없다
+하지만 “본문처럼 보이는 텍스트”는 있을 수 있다
+
+이 차이가 중요해.
+
+2-1. 원칙: view에는 macro body가 없다
+body.view는:
+
+storage의 매크로를 HTML 결과물로 치환
+
+<ac:*> 태그 자체 제거
+
+즉:
+
+<ac:structured-macro>
+  <ac:rich-text-body>
+    <p>text</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+↓
+
+<div class="expand-container">
+  <p>text</p>
+</div>
+👉 본문 텍스트는 “남아 있지만”
+👉 매크로 구조 정보는 사라짐
+
+2-2. 그래서 “본문이 있다”는 표현이 애매한 이유
+storage 기준
+본문은 macro 내부에 소속
+
+구조 정보 있음
+
+view 기준
+본문은 그냥 일반 HTML 텍스트
+
+macro에 속했다는 정보 ❌
+
+2-3. 실무적으로 이게 의미하는 것
+🔹 body.view만 쓰면
+expand / tabs 구분 불가
+
+code block인지 일반 text인지 모호
+
+"숨겨진 콘텐츠" 여부 판단 불가
+
+하지만:
+
+텍스트는 전부 존재
+
+embedding에는 충분
+
+🔹 body.storage를 함께 쓰면
+이 텍스트가:
+
+expand 안인지
+
+tab A인지
+
+code인지
+알 수 있음
+
+2-4. 예시로 보면 직관적
+storage
+<ac:structured-macro ac:name="expand">
+  <ac:rich-text-body>
+    <p>이 내용은 접혀 있음</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+view
+<div class="expand-content">
+  <p>이 내용은 접혀 있음</p>
+</div>
+👉 text는 존재
+👉 “expand 안에 있었다”는 정보는 소실
+
+🔚 최종 요약
+1️⃣ macro tag
+매크로 종류와 무관
+
+tag 자체는 유한
+
+핵심 tag: ac:structured-macro (+ body/parameter)
+
+2️⃣ body.view의 본문
+macro tag ❌
+
+macro 내부 텍스트 ⭕ (HTML로 풀림)
+
+구조 정보는 사라짐
+
+이제 남은 결정 포인트는 하나야 👇
+👉 “텍스트만 필요하냐” vs “문맥(구조)도 필요하냐”
+
+원하면:
+
+storage + view 병합해서
+"[Expand] …" / "[Tab: Backend] …" 같은 prefix 붙이는 방법
+
+macro-aware chunking 전략
+
+까지 바로 이어서 설명해줄게.
+
+나의 말:
+1. body.view로 보면 confluence macro tag는 없다는 거지? 위에서는 조금 있을 수 있다고 해서 헛갈려. 2. body.view도 사실상 html 문서니까 기본적인 구조를 파악은 가능하지 않아? embedding을 위한 split 관점에서는 충분히 괜찮을 것 같은데? 어때? 3. 그래도 더 복잡한 구조가 필요할 수도 있으니 confluence macro tag에 대한 더 자세한 설명과 예시 보여줘
+ChatGPT의 말:
+아주 정확한 지점들을 짚고 있어.
+이번엔 헷갈릴 여지를 없애는 방식으로 딱 잘라서 정리할게.
+
+1️⃣ body.view에 Confluence macro tag(ac:*)가 있나?
+🔑 최종 결론 (명확히)
+body.view에는 Confluence 전용 macro tag (ac:*)가 없다
+
+이걸 기준으로 생각해도 된다.
+
+왜 이전에 “조금 있을 수 있다”고 느껴졌을까?
+그건 매크로의 “결과물 HTML” 이 있기 때문이야.
+
+예시
+storage
+<ac:structured-macro ac:name="expand">
+  <ac:rich-text-body>
+    <p>숨겨진 내용</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+view
+<div class="expand-container">
+  <div class="expand-content">
+    <p>숨겨진 내용</p>
+  </div>
+</div>
+ac:* ❌
+
+일반 HTML 태그 ⭕
+
+매크로는 “사라지고”, HTML 결과만 남음
+
+그래서:
+
+✔ body.view에 macro tag는 없다
+✔ macro의 효과만 HTML로 남는다
+
+2️⃣ body.view도 HTML인데, embedding split 관점에서 충분하지 않아?
+🔑 결론
+네 말이 맞다. 대부분의 경우 “충분히 좋다”
+
+그리고 이건 실무에서 가장 흔한 선택이기도 해.
+
+body.view 기준 parsing이 충분한 이유
+1️⃣ 구조가 이미 정리됨
+<p>, <ul>, <li>, <table>
+
+사람이 보는 구조 = LLM이 이해하기 좋은 구조
+
+2️⃣ 숨겨진 콘텐츠도 다 포함됨
+expand / tabs → DOM 안에 전부 존재
+
+UI에서 안 보여도 text는 있음
+
+3️⃣ split 기준으로도 안정적
+soup.get_text(separator="\n\n")
+이렇게만 해도:
+
+문단 단위 split
+
+heading / list 흐름 유지
+
+4️⃣ embedding 목적에 매우 적합
+embedding은 “정확한 구조 복원”이 목적이 아님
+
+의미 밀도
+
+자연어 흐름
+
+검색 가능성
+
+이 세 가지만 맞으면 됨.
+
+언제 body.view만으로 부족해질까?
+상황	이유
+코드 블록 구분	일반 텍스트로 섞임
+expand / tab 구분	문맥 소실
+표의 컬럼 의미	flatten 필요
+task / status	의미 손실
+➡ 이때만 storage가 필요
+
+그래서 실무 패턴은 보통 이거야
+🥇 80% 케이스
+body.view → text → split → embed
+🥈 20% 케이스
+storage로 macro 판단
+view로 text 추출
+→ 구조 보강
+3️⃣ Confluence macro tag 구조 자세히 + 예시
+이제 storage 기준으로 설명할게.
+(이게 “진짜 매크로”다)
+
+3-1. 모든 구조적 매크로의 뿌리
+<ac:structured-macro ac:name="expand">
+  ...
+</ac:structured-macro>
+모든 매크로는 이 태그 하나로 시작
+
+매크로 종류 = ac:name
+
+3-2. 매크로 안에 들어갈 수 있는 구성 요소
+(1) parameter
+<ac:parameter ac:name="title">Details</ac:parameter>
+설정값
+
+UI 옵션
+
+(2) rich-text-body (일반 텍스트 포함)
+<ac:rich-text-body>
+  <p>문단</p>
+  <ul><li>리스트</li></ul>
+</ac:rich-text-body>
+(3) plain-text-body (코드, raw text)
+<ac:plain-text-body><![CDATA[
+print("hello")
+]]></ac:plain-text-body>
+3-3. 대표 매크로 예시들
+🔹 Expand
+<ac:structured-macro ac:name="expand">
+  <ac:parameter ac:name="title">More</ac:parameter>
+  <ac:rich-text-body>
+    <p>숨겨진 설명</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+🔹 Tabs
+<ac:structured-macro ac:name="tabs">
+  <ac:structured-macro ac:name="tab">
+    <ac:parameter ac:name="title">Backend</ac:parameter>
+    <ac:rich-text-body>
+      <p>API 설명</p>
+    </ac:rich-text-body>
+  </ac:structured-macro>
+</ac:structured-macro>
+🔹 Code
+<ac:structured-macro ac:name="code">
+  <ac:parameter ac:name="language">python</ac:parameter>
+  <ac:plain-text-body><![CDATA[
+def hello():
+    print("hi")
+]]></ac:plain-text-body>
+</ac:structured-macro>
+🔹 Include Page
+<ac:structured-macro ac:name="include-page">
+  <ac:parameter ac:name="page">Other Page</ac:parameter>
+</ac:structured-macro>
+➡ 실제 텍스트 없음
+➡ view에서는 포함된 page HTML로 치환됨
+
+3-4. 매크로 이해가 필요한 이유 (정리)
+목적	view만으로 충분?
+일반 문서 검색	⭕
+QA 챗봇	⭕
+코드 검색	❌
+구조 기반 답변	❌
+“이건 접힌 내용입니다” 같은 설명	❌
+🔚 최종 결론
+1️⃣ body.view
+ac:* macro tag ❌
+
+HTML 결과만 ⭕
+
+embedding에는 대부분 충분
+
+2️⃣ split 관점
+body.view + 적절한 separator → 실무 표준
+
+과도한 구조 복원은 오버엔지니어링
+
+3️⃣ macro tag
+storage에서만 존재
+
+tag 종류는 유한
+
+매크로 타입은 ac:name으로 무한
+
+지금 상황을 보면
+👉 “우선 body.view 기반으로 RAG 만들고”
+👉 문제 생기면 storage로 보강
+
+이 전략이 가장 좋아 보여.
+
+원하면 다음으로:
+
+body.view 기반 최소 파서 구현
+
+storage 보강 시점 체크리스트
+
+매크로별 “살릴지/버릴지” 정책표
+
+중에서 골라서 이어가자.
+
+나의 말:
+body.view일 때 : 1. expand의 경우 모두 펼쳤을 때의 내용이 필요하니까 사실상 괜찮을 것 같아. 접히는 부분들은 대부분들은 하위 제목이나 문단일테니까 chunking 괜찮을 것 같은데 어때? 2. tab도 html에서 tab name아래 하위 내용들이 있을 것 같은데 chunking 관점에서 어때? 3. table embedding 좀 까다로운 것 같은데 table 제외하고 embedding하고 meta에 table 내용 저장해서 이후에 model로 바로 불러오는 건 어떨까? table 주변 텍스트가 해당 table을 설명하고 있을 것 같은데 결국
+ChatGPT의 말:
+전체적으로 방향 판단이 아주 합리적이야.
+지금 질문은 “기술적으로 가능하냐”가 아니라 “RAG 품질 vs 복잡도” 트레이드오프를 정확히 보고 있어.
+항목별로 동의 / 주의 / 추천을 분리해서 답할게.
+
+1️⃣ body.view + expand → “모두 펼쳐진 텍스트”로 chunking, 괜찮을까?
+✅ 결론
+네, 대부분의 문서에서 매우 괜찮다
+(그리고 실무에서 가장 흔한 선택)
+
+왜 expand는 문제가 거의 없나
+UI 관점
+expand = “가독성용 접기”
+
+의미 구조는:
+
+하위 제목
+
+보충 설명
+
+예시
+
+body.view 관점
+expand 안의 내용은 이미 DOM에 존재
+
+CSS로만 접힘
+
+chunking 관점에서 보면
+상위 개념 설명
+
+(확장)
+세부 설명 A
+세부 설명 B
+→
+
+상위 개념 설명
+세부 설명 A
+세부 설명 B
+embedding 관점
+의미 손실 ❌
+
+오히려 검색 recall ↑
+
+언제만 주의하면 될까?
+케이스	설명
+expand 제목이 중요한 의미를 가질 때	예: “예외 사항”, “주의”
+같은 문단 반복	expand가 많을 때
+👉 이 정도는 나중에 prefix 추가로 해결 가능
+
+✔ 판단
+expand는 펼친 상태로 취급해도 문제 없음
+
+2️⃣ tab도 body.view 기준 chunking 괜찮을까?
+🔑 결론
+괜찮다. 다만 expand보다 “의미 충돌 가능성”은 조금 더 있다
+
+tab의 본질
+tab = 같은 주제의 여러 변형
+
+Backend / Frontend
+
+Linux / Windows
+
+v1 / v2
+
+body.view 구조
+<div class="tabs">
+  <div class="tab-pane">
+    <h3>Backend</h3>
+    <p>내용 A</p>
+  </div>
+  <div class="tab-pane">
+    <h3>Frontend</h3>
+    <p>내용 B</p>
+  </div>
+</div>
+👉 모든 내용은 DOM에 존재
+
+chunking 관점에서의 장단점
+👍 장점
+내용 유실 없음
+
+검색 recall ↑
+
+⚠️ 단점
+Backend / Frontend 내용이 섞여서:
+
+질문: “Backend 설정 방법?”
+
+chunk에 Frontend 내용이 같이 있을 수 있음
+
+실무 추천
+최소한 이건 하자
+# tab 제목을 문단 시작으로 인식
+<h3>Backend</h3>
+heading 기준 split
+
+chunk_size 줄이기 (300~500)
+
+✔ 판단
+tab도 body.view 기준으로 충분히 OK
+단, chunk 크기는 조금 보수적으로
+
+3️⃣ table은 embedding 제외 + metadata 저장 전략, 어떨까?
+이 질문은 “RAG 설계자 감각이 맞는지”를 보는 질문이야.
+
+🔑 결론
+굉장히 좋은 전략이다. 특히 초기 버전에서는 추천
+
+table embedding이 어려운 이유
+semantic density 낮음
+
+숫자 / key-value 혼합
+
+질문 패턴 다양
+
+| Name | Value |
+→ embedding 모델 입장에서는 의미 불분명
+
+네가 제안한 전략 해석
+table은 설명 대상이지
+검색 대상은 주변 텍스트
+
+이게 핵심이야.
+
+전략 구조
+1️⃣ embedding 대상
+“아래 표는 API Rate Limit을 설명한다”
+2️⃣ metadata에 table 저장
+{
+  "table_raw": "...",
+  "table_md": "...",
+  "table_json": ...
+}
+3️⃣ retrieval 후
+model에게:
+
+관련 텍스트 + table 함께 제공
+
+언제 특히 잘 맞나?
+문서 유형	적합도
+정책 문서	⭐⭐⭐⭐⭐
+설정 가이드	⭐⭐⭐⭐⭐
+수치 기준표	⭐⭐⭐⭐
+lookup 테이블	⭐⭐⭐⭐
+언제 안 맞나?
+경우	대안
+“표 안에서 검색”이 핵심	row-level embedding
+숫자 비교	DB 질의
+추천 hybrid 전략 (실무형)
+요소	처리
+table 설명 문단	embed
+table 자체	metadata
+table row	필요 시 별도 vector
+🔚 최종 판단 요약
+1️⃣ expand
+펼쳐서 chunking → 문제 없음
+
+오히려 recall 향상
+
+2️⃣ tab
+body.view 기준 OK
+
+heading 기준 split 권장
+
+3️⃣ table
+embedding 제외 전략 👍👍
+
+설명 텍스트가 핵심 signal
+
+table은 context로 후처리
+
+한 줄 결론
+지금 네 판단은 “RAG 2~3번 실패해본 사람의 판단”이다
+과하지도 부족하지도 않음.
+
+원하면 다음으로:
+
+body.view 기반 최소 embedding 파이프라인 코드
+
+table metadata → LLM prompt에 자연스럽게 주입하는 방법
+
+“table이 있는 chunk만 special handling” 전략
+
+중에서 하나 골라서 바로 이어가자.
+
+나의 말:
+google 등의 검색 관점에서 table의 내용을 바탕으로 검색이 되는 경우도 있어?
+ChatGPT의 말:
+짧게 답하면 **“예, 된다”**고,
+조금 더 정확히 말하면 **“된다 + 하지만 조건부다”**야.
+
+검색 엔진(특히 Google)의 table 인식/검색 방식을 기준으로 설명해볼게.
+
+1️⃣ Google은 table 내용을 실제로 인덱싱할까?
+✅ 결론
+한다. 일반 텍스트와 거의 동일하게 인덱싱한다.
+
+Google은:
+
+HTML <table> 내부의 텍스트
+
+<th>, <td> 값
+을 전부 크롤링 & 인덱싱한다.
+
+2️⃣ 그렇다면 “table 기반 검색”이 왜 되는 것처럼 보일까?
+핵심 포인트
+Google은 table을 “데이터 구조”로 이해하기보다
+“문맥이 있는 텍스트 묶음”으로 이해한다.
+
+3️⃣ Google 검색에서 table이 잘 걸리는 경우
+✅ Case 1: 주변 텍스트가 table을 설명할 때 (가장 중요)
+<p>다음 표는 HTTP 상태 코드와 의미를 정리한 것이다.</p>
+
+<table>
+  <tr><th>Code</th><th>Meaning</th></tr>
+  <tr><td>404</td><td>Not Found</td></tr>
+</table>
+검색어:
+
+HTTP 404 의미
+👉 table 자체보다 설명 문단 + table 내용 조합이 hit
+
+✅ Case 2: Column header가 명확할 때
+Code | Description
+404  | Not Found
+header가 자연어
+
+row 값도 의미 있음
+
+👉 “404 Not Found” 같은 쿼리에 잘 걸림
+
+✅ Case 3: 숫자 + 키워드 조합
+PostgreSQL max_connections default
+table 안에:
+
+Parameter | Default
+max_connections | 100
+👉 hit 가능성 높음
+
+4️⃣ Google이 table을 “특별히” 처리하는 경우
+🔹 Rich Result / Featured Snippet
+Google은 table을:
+
+FAQ
+
+비교표
+
+가격표
+같은 **“정형 데이터 후보”**로 인식할 수 있음
+
+하지만:
+
+이건 검색 결과 표현(UI) 문제
+
+인덱싱 방식 자체는 크게 다르지 않음
+
+5️⃣ 그렇다면 왜 RAG에서는 table embedding이 까다로울까?
+Google vs Vector Search 차이
+항목	Google	Vector DB
+검색 방식	keyword + ranking	semantic similarity
+table 처리	text flatten	dense vector
+숫자 의미	직접 매칭	약함
+구조 활용	거의 없음	없음
+👉 Google은:
+
+keyword가 강함
+
+“404” 같은 exact match 잘함
+
+👉 embedding은:
+
+숫자/기호에 약함
+
+column 구조 의미 희석됨
+
+6️⃣ 네가 제안한 전략을 Google 관점에서 보면?
+table은 설명 대상이지
+검색 entry point는 주변 텍스트다
+
+👉 Google과 같은 사고 방식
+
+Google도:
+
+table만 덜렁 있는 페이지 ❌
+
+설명 + table ⭕ 를 선호
+
+7️⃣ 그래서 RAG에선 어떻게 하는 게 베스트냐면
+🥇 추천 (Google식)
+table 앞/뒤 설명 문단 → embed
+
+table은 raw text / md / json으로 보관
+
+검색 hit 후:
+
+관련 table을 context로 직접 주입
+
+🥈 필요할 때만
+row-level embedding
+
+key-value flatten
+
+🔚 최종 요약
+✅ Google은 table 내용을 인덱싱한다
+
+✅ 하지만 table 단독이 아니라 문맥이 중요
+
+❌ table 구조를 깊게 이해하지는 않는다
+
+✅ 네 전략은 Google 검색 방식과 매우 유사하다
+
+한 줄 결론
+“Google처럼 하자”는 판단은 RAG 설계에서도 거의 항상 안전하다.
+
+원하면:
+
+Google 검색이 table을 긁어가는 실제 HTML 패턴
+
+table 설명 문단 자동 탐지 로직
+
+“이 table을 context로 붙일지 말지” 판단 기준
+
+이 중 하나로 더 파보자.
+
+
+
+선택된 파일 없음선택된 파일 없음
